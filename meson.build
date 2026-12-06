@@ -3202,7 +3202,7 @@ foreach target : target_dirs
     # takes the guest's page size per device, arm64 guests under TCG on Linux.
     if pvg.found() and (target in accelerator_targets.get('CONFIG_HVF', []) or
                         target in accelerator_targets.get('CONFIG_KVM', []) or
-                        (host_os == 'linux' and target == 'aarch64-softmmu'))
+                        (host_os in ['linux', 'darwin'] and target == 'aarch64-softmmu'))
       target_kconfig += 'CONFIG_MAC_PVG=y'
     endif
 
