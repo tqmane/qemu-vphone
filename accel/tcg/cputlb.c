@@ -159,9 +159,14 @@ static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
      * guest flushes single pages often enough that 5-11% of its lookups
      * found their slot emptied. Called on @cpu itself, like the generation.
      */
+    tb_jmp_cache_ras_stale(jc);
     i0 = tb_jmp_cache_hash_page(page_addr);
-    for (i = 0; i < TB_JMP_PAGE_SIZE; i++) {
-        jc->array[i0 + i].gen = jc->gen - 1;
+    /* a new generation of the page's bucket (tb-jmp-cache.h) */
+    if (unlikely(++jc->bgen[i0 >> TB_JMP_BUCKET_SHIFT] == 0)) {
+        /* wrapped: an entry of the bucket could pass for current again */
+        for (i = 0; i < TB_JMP_PAGE_SIZE; i++) {
+            qatomic_set(&jc->array[i0 + i].tb, NULL);
+        }
     }
 }
 
@@ -372,9 +377,13 @@ static void flush_all_helper(CPUState *src, run_on_cpu_func fn,
     }
 }
 
-static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
+/*
+ * Flush @asked's TLBs of @cpu, by @cpu. @asid >= 0: the flush only switches
+ * the address space to ASID @asid, so the jump cache takes that address
+ * space's generation (tcg_switch_jmp_cache()) instead of a new epoch.
+ */
+static void tlb_flush_mmuidx_work(CPUState *cpu, MMUIdxMap asked, int64_t asid)
 {
-    MMUIdxMap asked = data.host_int;
     MMUIdxMap all_dirty, work, to_clean;
     int64_t now = get_clock_realtime();
 
@@ -396,7 +405,11 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
 
     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
 
-    tcg_stale_jmp_cache(cpu);
+    if (asid >= 0) {
+        tcg_switch_jmp_cache(cpu, asid);
+    } else {
+        tcg_stale_jmp_cache(cpu);
+    }
 
     if (to_clean == ALL_MMUIDX_BITS) {
         qatomic_set(&cpu->neg.tlb.c.full_flush_count,
@@ -410,6 +423,22 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
                         ctpop32(asked & ~to_clean));
         }
     }
+}
+
+static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
+{
+    tlb_flush_mmuidx_work(cpu, data.host_int, -1);
+}
+
+/*
+ * vphone-linux: tlb_flush() for a change of address space alone, to ASID
+ * @asid (tb-jmp-cache.h): the TLBs are flushed, as they hold no ASID, but
+ * the jump cache keeps what it filled under @asid.
+ */
+void tlb_flush_asid_switch(CPUState *cpu, uint32_t asid)
+{
+    assert_cpu_is_self(cpu);
+    tlb_flush_mmuidx_work(cpu, ALL_MMUIDX_BITS, asid);
 }
 
 void tlb_flush_by_mmuidx(CPUState *cpu, MMUIdxMap idxmap)
@@ -435,9 +464,10 @@ void tlb_flush(CPUState *cpu)
  *               entry for the moment its part waits in its queue;
  *   2           a barrier: the other parts are queued, the source flushes at once and then waits
  *               until every other part ran (running its own queued work meanwhile, so two
- *               flushing CPUs cannot wait on each other), with no global stop. The wait gives up
- *               after a millisecond, or at once where an exclusive section is pending, as one
- *               it would otherwise deadlock against.
+ *               flushing CPUs cannot wait on each other), with no global stop. Where a part has
+ *               not run after VPHONE_TLB_BARRIER_US (default 1000), or an exclusive section is
+ *               pending (which the wait would deadlock against), it falls back on mode 0's
+ *               exclusive section, so a CPU never runs guest code past the flush unflushed.
  * XNU broadcasts TLB invalidations so often that the exclusive sections of mode 0 serialize the
  * vCPUs.
  */
@@ -452,9 +482,17 @@ static int tlb_flush_mode(void)
     return mode;
 }
 
+/*
+ * vphone-linux: @counted[i] is set while vCPU i's part is counted in @pending. A part queued on a
+ * vCPU that is not running guest code is not waited for (tlb_flush_queue()): such a vCPU runs its
+ * queued work before it runs guest code again. Whoever clears the flag first (the source, or the
+ * part as it runs) takes the part out of @pending.
+ */
+#define TLB_BARRIER_CPUS 64
 typedef struct TLBFlushBarrier {
     int pending;
     int refs;
+    uint8_t counted[TLB_BARRIER_CPUS];
 } TLBFlushBarrier;
 
 typedef struct TLBFlushBarrierWork {
@@ -477,7 +515,10 @@ static void tlb_barrier_work(CPUState *cpu, run_on_cpu_data d)
     TLBFlushBarrierWork *w = d.host_ptr;
 
     w->fn(cpu, w->data);
-    qatomic_dec(&w->barrier->pending);
+    if (cpu->cpu_index >= TLB_BARRIER_CPUS ||
+        qatomic_xchg(&w->barrier->counted[cpu->cpu_index], 0)) {
+        qatomic_dec(&w->barrier->pending);
+    }
     tlb_barrier_unref(w->barrier);
     g_free(w);
 }
@@ -504,10 +545,69 @@ static void tlb_flush_queue(CPUState *dst, run_on_cpu_func fn, run_on_cpu_data d
         w->data = data;
         qatomic_inc(&b->pending);
         qatomic_inc(&b->refs);
+        if (dst->cpu_index < TLB_BARRIER_CPUS) {
+            qatomic_set(&b->counted[dst->cpu_index], 1);
+        }
         async_run_on_cpu(dst, tlb_barrier_work, RUN_ON_CPU_HOST_PTR(w));
+        /*
+         * vphone-linux: a vCPU not running guest code now runs its part before it does again:
+         * queuing set its exit_request, which cpu_exec() checks before its first TB, and only
+         * qemu_process_cpu_events() clears it, just before it runs the queue. This barrier pairs
+         * with cpu_exec_start()'s, so either we see it running or it sees exit_request. Waiting
+         * for such a vCPU only waited for a halted one to wake (7% of backboardd's time at rest).
+         */
+        smp_mb();
+        if (dst->cpu_index < TLB_BARRIER_CPUS && !qatomic_read(&dst->running) &&
+            qatomic_xchg(&b->counted[dst->cpu_index], 0)) {
+            qatomic_dec(&b->pending);
+        }
     } else {
         async_run_on_cpu(dst, fn, data);
     }
+}
+
+/*
+ * diag/tunable for mode 2: the barrier's wait limit (VPHONE_TLB_BARRIER_US, default 1000) and
+ * how its waits ended (VPHONE_TLB_BARRIER_STATS=1: every 10 s on stderr).
+ */
+static uint64_t tbw_done, tbw_timeout, tbw_excl, tbw_work;
+static int64_t tbw_last;
+
+static int64_t tlb_barrier_limit_ns(void)
+{
+    static int64_t ns = -1;
+
+    if (ns < 0) {
+        const char *e = getenv("VPHONE_TLB_BARRIER_US");
+        ns = (e && *e ? strtoll(e, NULL, 0) : 1000) * 1000;
+    }
+    return ns;
+}
+
+static void tlb_barrier_note(uint64_t *what)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *e = getenv("VPHONE_TLB_BARRIER_STATS");
+        on = e && *e == '1';
+    }
+    if (!on) {
+        return;
+    }
+    qatomic_inc(what);
+    int64_t now = get_clock_realtime() / 1000000000;
+    int64_t last = qatomic_read(&tbw_last);
+    if (now >= last + 10 && qatomic_cmpxchg(&tbw_last, last, now) == last) {
+        fprintf(stderr, "barrierstat done=%" PRIu64 " timeout=%" PRIu64 " exclusive=%" PRIu64
+                " exclusive_work=%" PRIu64 "\n", qatomic_read(&tbw_done),
+                qatomic_read(&tbw_timeout), qatomic_read(&tbw_excl), qatomic_read(&tbw_work));
+    }
+}
+
+/* The exclusive section a barrier falls back on: it does nothing but stop every vCPU. */
+static void tlb_barrier_fallback(CPUState *cpu, run_on_cpu_data d)
+{
 }
 
 /* Runs the source CPU's part of a synced flush, the flush's last step. */
@@ -527,13 +627,31 @@ static void tlb_flush_on_src(CPUState *src_cpu, run_on_cpu_func fn,
         if (!b) {
             return;
         }
-        deadline = get_clock() + 1000000;
+        deadline = get_clock() + tlb_barrier_limit_ns();
         while (qatomic_read(&b->pending) > 0) {
-            if (cpu_exclusive_pending() || get_clock() > deadline ||
-                !process_queued_cpu_work_nonexclusive(src_cpu)) {
+            if (cpu_exclusive_pending()) {
+                tlb_barrier_note(&tbw_excl);
+                break;
+            }
+            if (get_clock() > deadline) {
+                tlb_barrier_note(&tbw_timeout);
+                break;
+            }
+            if (!process_queued_cpu_work_nonexclusive(src_cpu)) {
+                tlb_barrier_note(&tbw_work);
                 break;
             }
             cpu_relax();
+        }
+        if (qatomic_read(&b->pending) <= 0) {
+            tlb_barrier_note(&tbw_done);
+        } else {
+            /*
+             * A part has not run yet: fall back on mode 0's synchronization, an exclusive
+             * section, which stops every vCPU; one whose part waits runs it before it runs
+             * guest code again (its queued work comes first).
+             */
+            async_safe_run_on_cpu(src_cpu, tlb_barrier_fallback, RUN_ON_CPU_NULL);
         }
         tlb_barrier_unref(b);
         return;
@@ -879,16 +997,17 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
     /*
      * For more than a few pages it takes longer to clear each page's
      * entries than to put the whole cache in doubt.
-     * vphone-linux: "a few" is 4 pages (VPHONE_JC_RANGE_PAGES), not 512:
-     * marking is 256 stale entries a page, each on a cache line of its own
-     * (48-byte entries), and an iOS guest's range flushes made that loop 3%
-     * of vCPU time; a generation bump costs one TLB lookup per entry at its
-     * next use instead.
+     * vphone-linux: clearing a page is one store, a new generation of its
+     * bucket (tb-jmp-cache.h), so "a few" is a page a bucket, 512 pages
+     * (VPHONE_JC_RANGE_PAGES sets fewer). It had been 4, when clearing marked
+     * 256 entries a page: an iOS guest's range flushes then started nearly
+     * half the jump cache's epochs, each of which costs a TLB lookup per
+     * entry at its next use.
      */
     static uint64_t range_pages;
     if (unlikely(!range_pages)) {
         const char *e = getenv("VPHONE_JC_RANGE_PAGES");
-        range_pages = e && *e ? MAX(strtoull(e, NULL, 0), 1) : 4;
+        range_pages = e && *e ? MAX(strtoull(e, NULL, 0), 1) : TB_JMP_BUCKETS;
     }
     if (d.len >= TARGET_PAGE_SIZE * MIN(range_pages, 2 * TB_JMP_PAGE_SIZE)) {
         tcg_stale_jmp_cache(cpu);
@@ -1704,6 +1823,28 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, vaddr addr,
     }
 
     return qemu_ram_addr_from_host_nofail(p);
+}
+
+/*
+ * vphone-linux: make sure @cpu's softmmu TLB, in its current code MMU index,
+ * holds a plain code entry for @addr's page (no fault is raised: a page that
+ * cannot be executed is left alone). A checked cross-page link (translate-a64.c) tests this entry;
+ * TB lookups that hit the jump cache never fill it, so after a TLB flush
+ * (every address space switch) such a link would otherwise keep taking the
+ * slow way until something else filled the entry.
+ */
+void vphone_tlb_fill_code(CPUState *cpu, vaddr addr)
+{
+    int mmu_idx = cpu_mmu_index(cpu, true);
+    CPUTLBEntry *entry = tlb_entry(cpu, mmu_idx, addr);
+    CPUTLBEntryFull *full;
+    void *host;
+
+    if (likely(tlb_read_idx(entry, MMU_INST_FETCH) == (addr & TARGET_PAGE_MASK))) {
+        return;
+    }
+    (void)probe_access_internal(cpu, addr, 0, MMU_INST_FETCH, mmu_idx, true,
+                                &host, &full, 0);
 }
 
 /* Load/store with atomicity primitives. */

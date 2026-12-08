@@ -535,6 +535,12 @@ static inline bool arm_cpu_data_is_big_endian(CPUARMState *env)
     }
 }
 
+/*
+ * GEXIT: back from the current guarded level to where ASPSR_GL selects,
+ * without TCG's logging or hflags (vphone-linux, for GXF emulation).
+ */
+void aarch64_gxf_exit(CPUARMState *env);
+
 static inline void aarch64_save_sp(CPUARMState *env, int el)
 {
     if (env->pstate & PSTATE_SP) {
@@ -2017,5 +2023,18 @@ bool arm_pan_enabled(CPUARMState *env);
 
 /* Compare uint64_t for qsort and bsearch. */
 int compare_u64(const void *a, const void *b);
+
+/* vphone-linux measurement markers (VPHONE_MARK, helper.c) */
+/* vphone diagnostic: system register accesses (VPHONE_SYSREG_STATS, helper-a64.c) */
+enum {
+    VPHONE_SR_READ = 1, VPHONE_SR_TBEND = 2, VPHONE_SR_IO = 4, VPHONE_SR_FN = 8,
+    VPHONE_SR_ACCESSFN = 16,
+};
+void vphone_sysreg_dump(const char *what);
+bool vphone_sysreg_stats_enable(void);
+/* counter register reads that need no BQL (helper.c, VPHONE_FAST_CNT) */
+bool vphone_is_counter_read(const ARMCPRegInfo *ri);
+bool vphone_mark_on(void);
+void vphone_mark_op(CPUARMState *env, uint64_t op, uint64_t arg);
 
 #endif

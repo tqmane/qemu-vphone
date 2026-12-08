@@ -21,10 +21,20 @@
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "exec/cputlb.h"
+#include "system/tcg.h"
 #include "hw/arm/apple-silicon/a13_gxf.h"
 #include "target/arm/cpregs.h"
 #include "target/arm/cpu.h"
 #include "target/arm/internals.h"
+
+/*
+ * vphone-linux: TCG's TLB only exists under TCG. Under KVM, GXF/PAC emulation
+ * (target/arm/apple-virt.c) reloads its shadow tables when SPRR changes.
+ */
+#define gxf_tlb_flush(cs) \
+    do { if (tcg_enabled()) { tlb_flush(cs); } } while (0)
+#define gxf_tlb_flush_by_mmuidx(cs, idxmap) \
+    do { if (tcg_enabled()) { tlb_flush_by_mmuidx(cs, idxmap); } } while (0)
 
 static CPAccessResult access_gxf(CPUARMState *env, const ARMCPRegInfo *ri,
                                  bool isread)
@@ -143,7 +153,15 @@ static void sprr_perm_el0_write(CPUARMState *env, const ARMCPRegInfo *ri,
 {
     // maybe use uint64_t for mask/umask?
     uint64_t perm = raw_read(env, ri);
-    uint32_t mask = env->sprr.mprr_el_br_el1[0][0];
+    /*
+     * vphone-linux: in the M1 layout the EL0 mask is C3_0 (m1n1's
+     * SPRR_UMPRR_EL1), which iOS loads per process: TPRO's bit for all, plus
+     * the JIT index's RX<->RW bit for a process allowed to JIT. C3_1 is the
+     * kernel's mask (SPRR_PMPRR_EL1): with it, WebKit's write enabling its
+     * JIT memory changed nothing and WebContent crashed at startup.
+     */
+    uint32_t mask = env->sprr_cfg.unified_perms ? env->sprr.c3_0
+                                                : env->sprr.mprr_el_br_el1[0][0];
     static unsigned logged;
 
     if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 64) {
@@ -155,7 +173,15 @@ static void sprr_perm_el0_write(CPUARMState *env, const ARMCPRegInfo *ri,
                       arm_is_guarded(env));
     }
     if (arm_current_el(env)) {
-        raw_write(env, ri, value);
+        /*
+         * vphone-linux: the kernel's write changes the permissions of the TLB
+         * entries filled at EL0 (all in E10_0) too: drop them, as an EL0 write
+         * does below, or EL0 keeps the old ones until the next flush.
+         */
+        if (raw_read(env, ri) != value) {
+            raw_write(env, ri, value);
+            gxf_tlb_flush_by_mmuidx(env_cpu(env), ARMMMUIdxBit_E10_0);
+        }
         return;
     }
 
@@ -176,12 +202,21 @@ static void sprr_perm_el0_write(CPUARMState *env, const ARMCPRegInfo *ri,
     // what's about bit36?
     // Visual also accidentally found it on his own "TPRO regions should not be writable on entry to dyld"
 
+    /*
+     * vphone-linux: permissions are cached in TLB entries, so a change needs
+     * a flush; a write of the value already held does not (iOS rewrites
+     * these registers thousands of times a second, mostly unchanged).
+     */
+    if (raw_read(env, ri) == perm &&
+        (!env->sprr_cfg.unified_perms || env->sprr.sprr_el_br_el1[0][1] == perm)) {
+        return;
+    }
     raw_write(env, ri, perm);
     if (env->sprr_cfg.unified_perms) {
         env->sprr.sprr_el_br_el1[0][1] = perm;
     }
 
-    tlb_flush_by_mmuidx(env_cpu(env), ARMMMUIdxBit_E10_0);
+    gxf_tlb_flush_by_mmuidx(env_cpu(env), ARMMMUIdxBit_E10_0);
 }
 
 /* S3_6_C15_C1_6: EL0/BR1 table, or the EL1 table in the unified layout */
@@ -203,13 +238,21 @@ static void sprr_c1_6_write(CPUARMState *env, const ARMCPRegInfo *ri,
                       env_cpu(env)->cpu_index, env->pc, value,
                       env->sprr_cfg.unified_perms, arm_is_guarded(env));
     }
+    /* vphone-linux: unchanged permissions keep the TLB valid (see C1_5) */
     if (env->sprr_cfg.unified_perms) {
+        if (env->sprr.sprr_el_br_el1[1][0] == value &&
+            env->sprr.sprr_el_br_el1[1][1] == value) {
+            return;
+        }
         env->sprr.sprr_el_br_el1[1][0] = value;
         env->sprr.sprr_el_br_el1[1][1] = value;
     } else {
+        if (env->sprr.sprr_el_br_el1[0][1] == value) {
+            return;
+        }
         env->sprr.sprr_el_br_el1[0][1] = value;
     }
-    tlb_flush(env_cpu(env));
+    gxf_tlb_flush(env_cpu(env));
 }
 
 static void sprr_c1_6_reset(CPUARMState *env, const ARMCPRegInfo *ri)
@@ -220,7 +263,7 @@ static void sprr_c1_6_reset(CPUARMState *env, const ARMCPRegInfo *ri)
     env->sprr.sprr_el_br_el1[1][1] = env->sprr.sprr_el_br_el1[1][0];
 }
 
-/* S3_6_C15_C3_0: EL1/BR1 table, or a register of its own when unified */
+/* S3_6_C15_C3_0: EL1/BR1 table, or when unified the EL0 write mask (SPRR_UMPRR_EL1) */
 static uint64_t sprr_c3_0_read(CPUARMState *env, const ARMCPRegInfo *ri)
 {
     return env->sprr_cfg.unified_perms ? env->sprr.c3_0
@@ -241,9 +284,9 @@ static void sprr_c3_0_write(CPUARMState *env, const ARMCPRegInfo *ri,
     }
     if (env->sprr_cfg.unified_perms) {
         env->sprr.c3_0 = value;
-    } else {
+    } else if (env->sprr.sprr_el_br_el1[1][1] != value) {
         env->sprr.sprr_el_br_el1[1][1] = value;
-        tlb_flush(env_cpu(env));
+        gxf_tlb_flush(env_cpu(env));
     }
 }
 

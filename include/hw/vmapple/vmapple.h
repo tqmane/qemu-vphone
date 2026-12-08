@@ -24,6 +24,8 @@
 
 #define TYPE_VMAPPLE_SEP_STORAGE "vresearch-sep-storage"
 
+#define TYPE_VMAPPLE_AVP_RTC "vresearch-avp-rtc"
+
 #define TYPE_VMAPPLE_VUSB "vresearch-vusb"
 #define TYPE_VMAPPLE_VUSB_PCI "vresearch-vusb-pci"
 
@@ -47,5 +49,8 @@ GByteArray *vusb_pop_host_msg(DeviceState *vusb);
 void vusb_unpop_host_msg(DeviceState *vusb, GByteArray *msg);
 /* A device to host message ({u8 code; u8 ep; data}). */
 void vusb_msg_to_host(DeviceState *vusb, const uint8_t *msg, uint32_t len);
+
+/* Debug: prints the current vCPU's guest call stack */
+void vr_debug_guest_stack(const char *tag);
 
 #endif /* HW_VMAPPLE_VMAPPLE_H */

@@ -639,6 +639,8 @@ typedef struct CPUArchState {
         uint64_t mprr_s3_6_c15_c3_5;
         /* S3_6_C15_C3_0 when sprr_cfg.unified_perms is set */
         uint64_t c3_0;
+        /* S3_6_C15_C1_7: unused by the M1 layout, kept for GXF/PAC emulation */
+        uint64_t c1_7;
     } sprr;
 
     struct {
@@ -820,6 +822,9 @@ typedef struct CPUArchState {
     /* Fields up to this point are cleared by a CPU reset */
     struct {} end_reset_fields;
 
+    /* vphone diagnostic: executed instructions per class (VPHONE_INSN_STATS) */
+    uint64_t vphone_icount[24];
+
     /*
      * Newer SPRR layout (M1/A14 and later, the vresearch101 CPU): one
      * permission table per EL, S3_6_C15_C1_5 for EL0 and S3_6_C15_C1_6 for
@@ -833,6 +838,14 @@ typedef struct CPUArchState {
     } sprr_cfg;
 
     /* Fields after this point are preserved across CPU reset. */
+
+    /*
+     * Host FP control and status (MXCSR on x86) saved across a run of
+     * generated code, which a reset can happen inside, so kept here: see
+     * target/arm/tcg/host-fpcr.h.
+     */
+    uint64_t host_fpcr_saved;
+    bool host_fp_active;
 
     /* Internal CPU feature flags.  */
     uint64_t features;
@@ -1251,6 +1264,14 @@ void arm_gt_sel2timer_cb(void *opaque);
 void arm_gt_sel2vtimer_cb(void *opaque);
 
 unsigned int gt_cntfrq_period_ns(ARMCPU *cpu);
+/* The generic timer's count at QEMU_CLOCK_VIRTUAL time @ns, exactly. */
+uint64_t gt_ns_to_ticks(ARMCPU *cpu, uint64_t ns);
+/*
+ * The earliest QEMU_CLOCK_VIRTUAL time at which the count reaches @ticks
+ * (the exact inverse of gt_ns_to_ticks); INT64_MAX when that is beyond the
+ * range of a QEMUTimer.
+ */
+int64_t gt_ticks_to_ns(ARMCPU *cpu, uint64_t ticks);
 void gt_rme_post_el_change(ARMCPU *cpu, void *opaque);
 
 #define ARM_AFF0_SHIFT 0
@@ -3131,6 +3152,10 @@ REG_FIELD(TBFLAG_A64, NV2_MEM_BE, 36, 1)
 REG_FIELD(TBFLAG_A64, AH, 37, 1)   /* FPCR.AH */
 REG_FIELD(TBFLAG_A64, NEP, 38, 1)   /* FPCR.NEP */
 REG_FIELD(TBFLAG_A64, ZT0EXC_EL, 39, 2)
+REG_FIELD(TBFLAG_A64, FZ, 41, 1)     /* FPCR.FZ */
+REG_FIELD(TBFLAG_A64, FZ16, 42, 1)   /* FPCR.FZ16 */
+REG_FIELD(TBFLAG_A64, AHP, 43, 1)    /* FPCR.AHP */
+REG_FIELD(TBFLAG_A64, FIZ, 44, 1)    /* FPCR.FIZ */
 
 /*
  * Helpers for using the above. Note that only the A64 accessors use

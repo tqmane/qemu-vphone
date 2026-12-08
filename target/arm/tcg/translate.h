@@ -110,6 +110,8 @@ typedef struct DisasContext {
     bool ss_active;
     /* vphone diagnostic (VPHONE_LOOKUP_STATS): why the TB ends in a lookup. */
     int vphone_lookup_reason;
+    /* vphone-linux: the TB ends in a return (RET, RETAA, RETAB): VPHONE_RAS. */
+    bool vphone_ras_ret;
     bool pstate_ss;
     /* True if the insn just emitted was a load-exclusive instruction
      * (necessary for syndrome information for single step exceptions),
@@ -166,6 +168,11 @@ typedef struct DisasContext {
     bool fpcr_ah;
     /* True if FPCR.NEP is 1 (FEAT_AFP scalar upper-element result handling) */
     bool fpcr_nep;
+    /* FPCR.{FZ,FZ16,AHP,FIZ}, which decide whether FP can run natively */
+    bool fpcr_fz;
+    bool fpcr_fz16;
+    bool fpcr_ahp;
+    bool fpcr_fiz;
     /*
      * >= 0, a copy of PSTATE.BTYPE, which will be 0 without v8.5-BTI.
      *  < 0, set by the current instruction.
@@ -846,10 +853,10 @@ static inline void gen_restore_rmode(TCGv_i32 old, TCGv_ptr fpst)
  */
 #define TRANS(NAME, FUNC, ...) \
     static bool trans_##NAME(DisasContext *s, arg_##NAME *a) \
-    { return FUNC(s, __VA_ARGS__); }
+    { return FUNC(s, ##__VA_ARGS__); }
 #define TRANS_FEAT(NAME, FEAT, FUNC, ...) \
     static bool trans_##NAME(DisasContext *s, arg_##NAME *a) \
-    { return dc_isar_feature(FEAT, s) && FUNC(s, __VA_ARGS__); }
+    { return dc_isar_feature(FEAT, s) && FUNC(s, ##__VA_ARGS__); }
 
 #define TRANS_FEAT_NONSTREAMING(NAME, FEAT, FUNC, ...)            \
     static bool trans_##NAME(DisasContext *s, arg_##NAME *a)      \

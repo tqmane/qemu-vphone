@@ -16,6 +16,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/lockable.h"
 #include "qapi/error.h"
 #include "qemu/module.h"
 #include "hw/intc/arm_gicv3.h"
@@ -380,6 +381,7 @@ static void gicv3_set_irq(void *opaque, int irq, int level)
      */
     GICv3State *s = opaque;
 
+    QEMU_LOCK_GUARD(&s->lock);
     if (irq < (s->num_irq - GIC_INTERNAL)) {
         /* external interrupt (SPI) */
         gicv3_dist_set_irq(s, irq + GIC_INTERNAL, level);
@@ -413,10 +415,79 @@ static void arm_gicv3_post_load(GICv3State *s)
     gicv3_cache_all_target_cpustates(s);
 }
 
+/*
+ * VPHONE-DEBUG: the GIC's state, for a hung guest (target/arm/kvm.c VR_HANG_DUMP): every
+ * interrupt pending, active or asserted, and each CPU interface's priorities.
+ */
+void gicv3_debug_dump(GICv3State *s, FILE *f)
+{
+    QEMU_LOCK_GUARD(&s->lock);
+    fprintf(f, "GIC %p: ctlr 0x%x num_irq %u cpus %u (first %u)\n", s, s->gicd_ctlr, s->num_irq,
+            s->num_cpu, s->first_cpu_index);
+    for (int irq = GIC_INTERNAL; irq < s->num_irq; irq++) {
+        bool pend = gicv3_gicd_pending_test(s, irq), act = gicv3_gicd_active_test(s, irq);
+        bool lvl = gicv3_gicd_level_test(s, irq);
+
+        if (pend || act || lvl) {
+            fprintf(f, "  SPI %d: pend %d act %d level %d enabled %d edge %d prio 0x%x route 0x%" PRIx64 "\n",
+                    irq, pend, act, lvl, gicv3_gicd_enabled_test(s, irq), gicv3_gicd_edge_trigger_test(s, irq),
+                    s->gicd_ipriority[irq], s->gicd_irouter[irq]);
+        }
+    }
+    for (int i = 0; i < s->num_cpu; i++) {
+        GICv3CPUState *cs = &s->cpu[i];
+
+        fprintf(f, "  cpu%d (vcpu %d): pend0 0x%x en0 0x%x act0 0x%x level 0x%x pmr 0x%" PRIx64
+                " grpen %" PRIx64 "/%" PRIx64 " apr1 %" PRIx64 " apr0 %" PRIx64 " hppi %d prio 0x%x grp %d"
+                " waker 0x%x\n",
+                i, cs->cpu ? cs->cpu->cpu_index : -1, cs->gicr_ipendr0, cs->gicr_ienabler0, cs->gicr_iactiver0,
+                cs->level, cs->icc_pmr_el1, cs->icc_igrpen[GICV3_G0], cs->icc_igrpen[GICV3_G1NS],
+                cs->icc_apr[GICV3_G1NS][0], cs->icc_apr[GICV3_G0][0], cs->hppi.irq, cs->hppi.prio, cs->hppi.grp,
+                cs->gicr_waker);
+    }
+}
+
+/* vphone-linux: the MMIO under the GIC's lock (GICv3State.lock). */
+static MemTxResult gicv3_dist_read_locked(void *opaque, hwaddr offset, uint64_t *data,
+                                          unsigned size, MemTxAttrs attrs)
+{
+    GICv3State *s = opaque;
+
+    QEMU_LOCK_GUARD(&s->lock);
+    return gicv3_dist_read(opaque, offset, data, size, attrs);
+}
+
+static MemTxResult gicv3_dist_write_locked(void *opaque, hwaddr offset, uint64_t data,
+                                           unsigned size, MemTxAttrs attrs)
+{
+    GICv3State *s = opaque;
+
+    QEMU_LOCK_GUARD(&s->lock);
+    return gicv3_dist_write(opaque, offset, data, size, attrs);
+}
+
+static MemTxResult gicv3_redist_read_locked(void *opaque, hwaddr offset, uint64_t *data,
+                                            unsigned size, MemTxAttrs attrs)
+{
+    GICv3RedistRegion *region = opaque;
+
+    QEMU_LOCK_GUARD(&region->gic->lock);
+    return gicv3_redist_read(opaque, offset, data, size, attrs);
+}
+
+static MemTxResult gicv3_redist_write_locked(void *opaque, hwaddr offset, uint64_t data,
+                                             unsigned size, MemTxAttrs attrs)
+{
+    GICv3RedistRegion *region = opaque;
+
+    QEMU_LOCK_GUARD(&region->gic->lock);
+    return gicv3_redist_write(opaque, offset, data, size, attrs);
+}
+
 static const MemoryRegionOps gic_ops[] = {
     {
-        .read_with_attrs = gicv3_dist_read,
-        .write_with_attrs = gicv3_dist_write,
+        .read_with_attrs = gicv3_dist_read_locked,
+        .write_with_attrs = gicv3_dist_write_locked,
         .endianness = DEVICE_NATIVE_ENDIAN,
         .valid.min_access_size = 1,
         .valid.max_access_size = 8,
@@ -424,8 +495,8 @@ static const MemoryRegionOps gic_ops[] = {
         .impl.max_access_size = 8,
     },
     {
-        .read_with_attrs = gicv3_redist_read,
-        .write_with_attrs = gicv3_redist_write,
+        .read_with_attrs = gicv3_redist_read_locked,
+        .write_with_attrs = gicv3_redist_write_locked,
         .endianness = DEVICE_NATIVE_ENDIAN,
         .valid.min_access_size = 1,
         .valid.max_access_size = 8,

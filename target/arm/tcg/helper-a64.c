@@ -808,6 +808,15 @@ illegal_return:
 
 void HELPER(gexit)(CPUARMState *env)
 {
+    /* Debug: VR_GXF_CALLS=1 logs what each GEXIT returns (x0, x1) */
+    if (getenv("VR_GXF_CALLS") && env_cpu(env)->cpu_index == 0) {
+        static unsigned n;
+        if (n++ < 40) {
+            fprintf(stderr, "GXF-CALL exit x0=0x%" PRIx64 " x1=0x%" PRIx64
+                    " elr_gl=0x%" PRIx64 "\n", env->xregs[0], env->xregs[1],
+                    env->gxf.elr_gl[1]);
+        }
+    }
     int cur_el = arm_current_el(env);
     uint32_t spsr = env->gxf.spsr_gl[cur_el];
     bool return_to_gl = (env->gxf.aspsr_gl[cur_el] & 1) != 0;
@@ -1971,6 +1980,113 @@ static const char *const vphone_lookup_names[] = {
 static __thread uint64_t vphone_lookup_counts[12];
 static __thread uint64_t vphone_lookup_total;
 
+/* a counter register read without the BQL (VPHONE_FAST_CNT, translate-a64.c) */
+uint64_t HELPER(vphone_cnt_read)(CPUARMState *env, const void *rip)
+{
+    const ARMCPRegInfo *ri = rip;
+
+    return ri->readfn(env, ri);
+}
+
+void HELPER(vphone_mark)(CPUARMState *env)
+{
+    vphone_mark_op(env, env->xregs[0], env->xregs[1]);
+}
+
+/*
+ * vphone diagnostic (VPHONE_SYSREG_STATS=1): executed system register
+ * accesses per (register, flags), in one global table, dumped (top 40) at
+ * each VPHONE_MARK begin/end. Flags: VPHONE_SR_*, current EL << 8.
+ */
+#define VPHONE_SR_SLOTS 4096
+static struct {
+    const ARMCPRegInfo *ri;
+    uint32_t fl;
+    uint64_t n;
+} vphone_sr[VPHONE_SR_SLOTS];
+static QemuMutex vphone_sr_lock;
+static bool vphone_sr_init;
+
+void HELPER(vphone_sysreg_stat)(const void *p, uint32_t fl)
+{
+    const ARMCPRegInfo *ri = p;
+    uint32_t h = (((uintptr_t)ri >> 4) * 0x9e3779b1u ^ fl * 0x85ebca6bu) % VPHONE_SR_SLOTS;
+
+    for (int i = 0; i < VPHONE_SR_SLOTS; i++, h = (h + 1) % VPHONE_SR_SLOTS) {
+        if (qatomic_read(&vphone_sr[h].ri) == ri && vphone_sr[h].fl == fl) {
+            qatomic_inc(&vphone_sr[h].n);
+            return;
+        }
+        if (qatomic_read(&vphone_sr[h].ri) == NULL) {
+            if (!qatomic_read(&vphone_sr_init)) {
+                return;
+            }
+            qemu_mutex_lock(&vphone_sr_lock);
+            if (vphone_sr[h].ri == NULL) {
+                vphone_sr[h].fl = fl;
+                qatomic_set(&vphone_sr[h].ri, ri);
+            }
+            qemu_mutex_unlock(&vphone_sr_lock);
+            if (vphone_sr[h].ri == ri && vphone_sr[h].fl == fl) {
+                qatomic_inc(&vphone_sr[h].n);
+                return;
+            }
+        }
+    }
+}
+
+static int vphone_sr_cmp(const void *a, const void *b)
+{
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+
+void vphone_sysreg_dump(const char *what)
+{
+    uint64_t (*order)[2];
+    int n = 0;
+
+    if (!qatomic_read(&vphone_sr_init)) {
+        return;
+    }
+    order = g_malloc(sizeof(*order) * VPHONE_SR_SLOTS);
+    for (int i = 0; i < VPHONE_SR_SLOTS; i++) {
+        if (vphone_sr[i].ri) {
+            order[n][0] = qatomic_read(&vphone_sr[i].n);
+            order[n][1] = i;
+            n++;
+        }
+    }
+    qsort(order, n, sizeof(order[0]), vphone_sr_cmp);
+    for (int k = 0; k < n && k < 40; k++) {
+        int i = order[k][1];
+        uint32_t fl = vphone_sr[i].fl;
+        fprintf(stderr, "vphone-sysreg %s %s n=%" PRIu64 " el=%u %s%s%s%s%s\n", what,
+                vphone_sr[i].ri->name, order[k][0], fl >> 8,
+                fl & VPHONE_SR_READ ? "read" : "write",
+                fl & VPHONE_SR_TBEND ? " tbend" : "",
+                fl & VPHONE_SR_IO ? " io" : "",
+                fl & VPHONE_SR_FN ? " fn" : "",
+                fl & VPHONE_SR_ACCESSFN ? " accessfn" : "");
+    }
+    g_free(order);
+}
+
+bool vphone_sysreg_stats_enable(void)
+{
+    static int on = -1;
+
+    if (unlikely(on < 0)) {
+        const char *e = getenv("VPHONE_SYSREG_STATS");
+        on = e && *e && atoi(e) != 0;
+        if (on) {
+            qemu_mutex_init(&vphone_sr_lock);
+            qatomic_set(&vphone_sr_init, true);
+        }
+    }
+    return on;
+}
+
 void HELPER(vphone_lookup_stat)(uint32_t reason)
 {
     if (reason >= ARRAY_SIZE(vphone_lookup_counts)) {
@@ -1983,6 +2099,52 @@ void HELPER(vphone_lookup_stat)(uint32_t reason)
         for (int i = 0; i < ARRAY_SIZE(vphone_lookup_counts); i++) {
             g_string_append_printf(line, " %s=%" PRIu64, vphone_lookup_names[i],
                                    vphone_lookup_counts[i]);
+        }
+        qemu_log_mask(LOG_GUEST_ERROR, "%s\n", line->str);
+    }
+}
+
+/*
+ * vphone diagnostic (VPHONE_LOOKUP_STATS=1): why a checked cross-page link
+ * (translate-a64.c gen_goto_tb_checked) took the slow way, read from the
+ * same softmmu TLB entry its code checked: the code comparator invalid (-1,
+ * flushed), the page right but flag bits set, another page in the entry,
+ * or the page right but another host address than the link's.
+ */
+static const char *const vphone_xpage_names[] = {
+    "xp-empty", "xp-flags", "xp-other", "xp-host",
+};
+static __thread uint64_t vphone_xpage_counts[4];
+static __thread uint64_t vphone_xpage_total;
+
+void HELPER(vphone_xpage_why)(CPUARMState *env, void *wantp, uint32_t fi)
+{
+    CPUState *cs = env_cpu(env);
+    CPUTLBDescFast *f = &cs->neg.tlb.f[fi];
+    uint64_t pc = env->pc;
+    uintptr_t off = (pc >> (TARGET_PAGE_BITS - CPU_TLB_ENTRY_BITS)) & f->mask;
+    CPUTLBEntry *e = (CPUTLBEntry *)((char *)f->table + off);
+    uint64_t tag = e->addr_code, page = pc & TARGET_PAGE_MASK;
+    uintptr_t want = qatomic_read((uintptr_t *)wantp);
+    int why;
+
+    if (tag == -1) {
+        why = 0;
+    } else if ((tag & TARGET_PAGE_MASK) == page && tag != page) {
+        why = 1;
+    } else if ((tag & TARGET_PAGE_MASK) != page) {
+        why = 2;
+    } else {
+        why = 3;
+        (void)want;
+    }
+    vphone_xpage_counts[why]++;
+    if (!(++vphone_xpage_total & ((1u << 22) - 1))) {
+        g_autoptr(GString) line = g_string_new("xpagestat");
+        g_string_append_printf(line, " cpu=%d", cs->cpu_index);
+        for (int i = 0; i < ARRAY_SIZE(vphone_xpage_counts); i++) {
+            g_string_append_printf(line, " %s=%" PRIu64, vphone_xpage_names[i],
+                                   vphone_xpage_counts[i]);
         }
         qemu_log_mask(LOG_GUEST_ERROR, "%s\n", line->str);
     }

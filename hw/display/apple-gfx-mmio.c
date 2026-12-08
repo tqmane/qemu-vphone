@@ -113,7 +113,9 @@ static bool apple_gfx_mmio_create_iosurface_device(AppleGFXMMIOState *s,
         .struct_size = sizeof(config),
         .memory_map = &memory_map,
         .callbacks = &callbacks,
+#ifdef CONFIG_RVG_GUEST_PAGE_SHIFT
         .guest_page_shift = s->guest_page_shift,
+#endif
     };
     RvgStatus status;
 
@@ -154,7 +156,9 @@ static void apple_gfx_mmio_realize(DeviceState *dev, Error **errp)
         .use_iosurface_mapper = true,
         .process_isolation = s->process_isolation,
         .callbacks = &callbacks,
+#ifdef CONFIG_RVG_GUEST_PAGE_SHIFT
         .guest_page_shift = s->guest_page_shift,
+#endif
     };
 
     if (!apple_gfx_common_realize(&s->common, dev, &config, errp)) {
@@ -205,6 +209,9 @@ static const Property apple_gfx_mmio_properties[] = {
      * own modes at its density.
      */
     DEFINE_PROP_STRING("resolution", AppleGFXMMIOState, common.resolution),
+    /* An explicit display-modes list describes the native panel, first. */
+    DEFINE_PROP_UINT32("pixels-per-inch", AppleGFXMMIOState,
+                       common.pixels_per_inch, 0),
     /*
      * The library's default is its own build's page size; on an x86_64 host
      * that would be 4 KiB, while every guest of this arm64 device uses 16.

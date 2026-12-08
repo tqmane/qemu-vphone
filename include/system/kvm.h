@@ -369,6 +369,8 @@ int kvm_arch_put_registers(CPUState *cpu, int level, Error **errp);
 int kvm_arch_get_default_type(MachineState *ms);
 
 int kvm_arch_init(MachineState *ms, KVMState *s);
+/* After system memory's listener is registered. */
+void kvm_arch_init_memory(MachineState *ms, KVMState *s);
 
 int kvm_arch_pre_create_vcpu(CPUState *cpu, Error **errp);
 int kvm_arch_init_vcpu(CPUState *cpu);
@@ -556,6 +558,10 @@ int kvm_set_one_reg(CPUState *cs, uint64_t id, void *source);
  * Returns: 0 on success, or a negative errno on failure.
  */
 int kvm_get_one_reg(CPUState *cs, uint64_t id, void *target);
+
+/* vphone-linux: answers a KVM_GET_ONE_REG from a copy, or is told of a KVM_SET_ONE_REG. */
+extern bool (*kvm_one_reg_get_hook)(CPUState *cs, uint64_t id, void *target);
+extern void (*kvm_one_reg_set_hook)(CPUState *cs, uint64_t id, const void *source);
 
 /* Notify resamplefd for EOI of specific interrupts. */
 void kvm_resample_fd_notify(int gsi);

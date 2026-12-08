@@ -2150,6 +2150,15 @@ endif
 
 config_host_data = configuration_data()
 
+# vphone-linux: a libreims_vgpu that takes the guest's page size per device (vphone-linux's
+# reims-vgpu fork; the upstream one assumes the host's).
+if pvg.found()
+  config_host_data.set('CONFIG_RVG_GUEST_PAGE_SHIFT',
+                       cc.has_member('RvgDeviceConfig', 'guest_page_shift',
+                                     prefix: '#include <reims_vgpu.h>',
+                                     dependencies: pvg))
+endif
+
 audio_drivers_selected = []
 if have_system
   audio_drivers_available = {
@@ -3193,7 +3202,7 @@ foreach target : target_dirs
     # takes the guest's page size per device, arm64 guests under TCG on Linux.
     if pvg.found() and (target in accelerator_targets.get('CONFIG_HVF', []) or
                         target in accelerator_targets.get('CONFIG_KVM', []) or
-                        (host_os == 'linux' and target == 'aarch64-softmmu'))
+                        (host_os in ['linux', 'darwin'] and target == 'aarch64-softmmu'))
       target_kconfig += 'CONFIG_MAC_PVG=y'
     endif
 
