@@ -205,7 +205,7 @@ static void vsock_conn_read_cb(void *opaque)
             ssize_t n = read(c->fd, &ch, 1);
             if (n == 1) {
                 c->hs_buf[c->hs_len++] = ch;
-                if (ch == n) {
+                if (ch == '\n') {
                     c->hs_buf[c->hs_len] = 0;
                     unsigned long port = 0;
                     if (sscanf(c->hs_buf, "CONNECT %lu", &port) == 1 &&
