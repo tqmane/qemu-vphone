@@ -424,17 +424,26 @@ void process_queued_cpu_work(CPUState *cpu)
 bool process_queued_cpu_work_nonexclusive(CPUState *cpu)
 {
     struct qemu_work_item *wi;
+    bool did_work = false;
+
+    if (qatomic_read(&cpu->work_list.sqh_first) == NULL) {
+        return true;
+    }
 
     qemu_mutex_lock(&cpu->work_mutex);
     while (!QSIMPLEQ_EMPTY(&cpu->work_list)) {
         wi = QSIMPLEQ_FIRST(&cpu->work_list);
         if (wi->exclusive) {
             qemu_mutex_unlock(&cpu->work_mutex);
+            if (did_work) {
+                qemu_cond_broadcast(&qemu_work_cond);
+            }
             return false;
         }
         QSIMPLEQ_REMOVE_HEAD(&cpu->work_list, node);
         qemu_mutex_unlock(&cpu->work_mutex);
         wi->func(cpu, wi->data);
+        did_work = true;
         qemu_mutex_lock(&cpu->work_mutex);
         if (wi->free) {
             g_free(wi);
@@ -443,7 +452,9 @@ bool process_queued_cpu_work_nonexclusive(CPUState *cpu)
         }
     }
     qemu_mutex_unlock(&cpu->work_mutex);
-    qemu_cond_broadcast(&qemu_work_cond);
+    if (did_work) {
+        qemu_cond_broadcast(&qemu_work_cond);
+    }
     return true;
 }
 

@@ -830,11 +830,31 @@ static inline int64_t get_clock(void)
 }
 
 #elif defined(__APPLE__)
+#include <mach/mach_time.h>
 
 static inline int64_t get_clock(void)
 {
-    /* Equivalent to `mach_continuous_time()` */
-    return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    /*
+     * Cache mach_timebase_info once instead of calling clock_gettime_nsec_np()
+     * (which showed up in macOS profiles trapping into mach_timebase_info).
+     * On Intel Macs numer == denom == 1 so mach_continuous_time() is already ns.
+     */
+    static uint64_t tb_packed;
+    uint64_t p = __atomic_load_n(&tb_packed, __ATOMIC_RELAXED);
+    if (unlikely(!p)) {
+        mach_timebase_info_data_t tb = { 1, 1 };
+        mach_timebase_info(&tb);
+        p = ((uint64_t)(tb.numer ? tb.numer : 1) << 32) |
+            (uint64_t)(tb.denom ? tb.denom : 1);
+        __atomic_store_n(&tb_packed, p, __ATOMIC_RELAXED);
+    }
+    uint32_t numer = (uint32_t)(p >> 32);
+    uint32_t denom = (uint32_t)p;
+    uint64_t ticks = mach_continuous_time();
+    if (likely(numer == denom)) {
+        return (int64_t)ticks;
+    }
+    return (int64_t)(((__uint128_t)ticks * numer) / denom);
 }
 
 #else
