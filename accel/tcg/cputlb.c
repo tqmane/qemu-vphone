@@ -329,7 +329,7 @@ static inline void tlb_n_used_entries_dec(CPUState *cpu, uintptr_t mmu_idx)
 
 void tlb_init(CPUState *cpu)
 {
-    int64_t now = get_clock_realtime();
+    int64_t now = get_clock();
     int i;
 
     qemu_spin_init(&cpu->neg.tlb.c.lock);
@@ -385,7 +385,7 @@ static void flush_all_helper(CPUState *src, run_on_cpu_func fn,
 static void tlb_flush_mmuidx_work(CPUState *cpu, MMUIdxMap asked, int64_t asid)
 {
     MMUIdxMap all_dirty, work, to_clean;
-    int64_t now = get_clock_realtime();
+    int64_t now = get_clock();
 
     assert_cpu_is_self(cpu);
 
@@ -596,7 +596,7 @@ static void tlb_barrier_note(uint64_t *what)
         return;
     }
     qatomic_inc(what);
-    int64_t now = get_clock_realtime() / 1000000000;
+    int64_t now = get_clock() / 1000000000;
     int64_t last = qatomic_read(&tbw_last);
     if (now >= last + 10 && qatomic_cmpxchg(&tbw_last, last, now) == last) {
         fprintf(stderr, "barrierstat done=%" PRIu64 " timeout=%" PRIu64 " exclusive=%" PRIu64
@@ -750,7 +750,7 @@ static void tlb_flush_page_locked(CPUState *cpu, int midx, vaddr page)
         tlb_debug("forcing full flush midx %d (%016"
                   VADDR_PRIx "/%016" VADDR_PRIx ")\n",
                   midx, lp_addr, lp_mask);
-        tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
+        tlb_flush_one_mmuidx_locked(cpu, midx, get_clock());
     } else {
         if (tlb_flush_entry_locked(tlb_entry(cpu, midx, page), page)) {
             tlb_n_used_entries_dec(cpu, midx);
@@ -941,7 +941,7 @@ static void tlb_flush_range_locked(CPUState *cpu, int midx,
         tlb_debug("forcing full flush midx %d ("
                   "%016" VADDR_PRIx "/%016" VADDR_PRIx "+%016" VADDR_PRIx ")\n",
                   midx, addr, mask, len);
-        tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
+        tlb_flush_one_mmuidx_locked(cpu, midx, get_clock());
         return;
     }
 
@@ -954,7 +954,7 @@ static void tlb_flush_range_locked(CPUState *cpu, int midx,
         tlb_debug("forcing full flush midx %d ("
                   "%016" VADDR_PRIx "/%016" VADDR_PRIx ")\n",
                   midx, d->large_page_addr, d->large_page_mask);
-        tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
+        tlb_flush_one_mmuidx_locked(cpu, midx, get_clock());
         return;
     }
 
