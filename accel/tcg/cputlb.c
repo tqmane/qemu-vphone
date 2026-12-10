@@ -615,7 +615,6 @@ static void tlb_flush_on_src(CPUState *src_cpu, run_on_cpu_func fn,
                              run_on_cpu_data data)
 {
     TLBFlushBarrier *b = tlb_barrier;
-    int64_t deadline;
 
     switch (tlb_flush_mode()) {
     case 1:
@@ -627,21 +626,25 @@ static void tlb_flush_on_src(CPUState *src_cpu, run_on_cpu_func fn,
         if (!b) {
             return;
         }
-        deadline = get_clock() + tlb_barrier_limit_ns();
-        while (qatomic_read(&b->pending) > 0) {
-            if (cpu_exclusive_pending()) {
-                tlb_barrier_note(&tbw_excl);
-                break;
+        if (qatomic_read(&b->pending) > 0) {
+            int64_t deadline = get_clock() + tlb_barrier_limit_ns();
+            unsigned int spins = 0;
+
+            while (qatomic_read(&b->pending) > 0) {
+                if (cpu_exclusive_pending()) {
+                    tlb_barrier_note(&tbw_excl);
+                    break;
+                }
+                if ((++spins & 63) == 0 && get_clock() > deadline) {
+                    tlb_barrier_note(&tbw_timeout);
+                    break;
+                }
+                if (!process_queued_cpu_work_nonexclusive(src_cpu)) {
+                    tlb_barrier_note(&tbw_work);
+                    break;
+                }
+                cpu_relax();
             }
-            if (get_clock() > deadline) {
-                tlb_barrier_note(&tbw_timeout);
-                break;
-            }
-            if (!process_queued_cpu_work_nonexclusive(src_cpu)) {
-                tlb_barrier_note(&tbw_work);
-                break;
-            }
-            cpu_relax();
         }
         if (qatomic_read(&b->pending) <= 0) {
             tlb_barrier_note(&tbw_done);
